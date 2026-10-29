@@ -22,9 +22,11 @@ from collections.abc import Callable
 from dataclasses import asdict
 from functools import wraps
 from typing import Any, ParamSpec
+from uuid import UUID, uuid4
 
-from flask import current_app, make_response, request, Response
-from flask_appbuilder.api import expose, protect, rison, safe
+from flask import Blueprint, current_app, make_response, redirect, render_template, request, Response, url_for
+from flask_appbuilder import AppBuilder
+from flask_appbuilder.api import BaseApi, expose, protect, rison, safe
 from flask_appbuilder.api.schemas import get_list_schema
 from flask_appbuilder.models.sqla.interface import SQLAInterface
 from flask_babel import lazy_gettext as t, ngettext
@@ -33,7 +35,6 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.orm import load_only, Query
 from superset_core.semantic_layers.config import SemanticCredentialReadiness
 from superset_core.semantic_layers.transport import ProviderRequestError
-from superset_core.semantic_layers.layer import SemanticLayerAuthenticationRequiredError
 
 from superset import db, event_logger, security_manager
 from superset.commands.semantic_layer.create import (
@@ -71,7 +72,7 @@ from superset.constants import MODEL_API_RW_METHOD_PERMISSION_MAP
 from superset.daos.semantic_layer import SemanticLayerDAO
 from superset.databases.filters import DatabaseFilter
 from superset.datasets.schemas import get_delete_ids_schema
-from superset.exceptions import SupersetSecurityException
+from superset.exceptions import OAuth2RedirectError, SupersetSecurityException
 from superset.models.core import Database
 from superset.semantic_layers.access import is_semantic_layers_enabled
 from superset.semantic_layers.dimension_resolution import grain_preference
@@ -91,6 +92,7 @@ from superset.semantic_layers.schemas import (
 from superset.semantic_layers.transport import build_provider_transport
 from superset.superset_typing import FlaskResponse
 from superset.utils import json
+from superset.utils.core import get_user_id
 from superset.views.base_api import (
     BaseSupersetApi,
     BaseSupersetModelRestApi,
@@ -98,6 +100,7 @@ from superset.views.base_api import (
     requires_json,
     statsd_metrics,
 )
+from superset.views.error_handling import handle_api_exception
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +284,7 @@ class SemanticViewRestApi(BaseSupersetModelRestApi):
     @protect()
     @_requires_semantic_layers
     @safe
+    @handle_api_exception
     @statsd_metrics
     @event_logger.log_this_with_context(
         action=lambda self, *args, **kwargs: f"{self.__class__.__name__}.structure",
@@ -347,6 +351,8 @@ class SemanticViewRestApi(BaseSupersetModelRestApi):
                     view.implementation.get_metrics(), key=lambda m: m.name
                 )
             ]
+        except OAuth2RedirectError:
+            raise
         except SupersetSecurityException as ex:
             return self.response(403, message=ex.message, errors=[ex.to_dict()])
         except Exception as ex:  # pylint: disable=broad-except
@@ -827,6 +833,8 @@ class SemanticLayerRestApi(BaseSupersetApi):
         "configuration_action": "write",
         "configuration_actions": "read",
         "semantic_layer_action": "read",
+        "oauth2_start": "read",
+        "oauth2_complete": "read",
         "runtime_schema": "read",
         # ``read`` (not the default ``can_views`` / ``can_connections``) so
         # these stay broadly accessible: ``SemanticLayer`` is in
@@ -961,6 +969,7 @@ class SemanticLayerRestApi(BaseSupersetApi):
     )
     @protect()
     @safe
+    @handle_api_exception
     @statsd_metrics
     @requires_json
     def configuration_action(
@@ -999,32 +1008,32 @@ class SemanticLayerRestApi(BaseSupersetApi):
             except SemanticLayerInvalidError as ex:
                 return self.response_400(message=str(ex))
 
+        tab_id = str(uuid4())
+        completion_url = self._oauth2_completion_url(tab_id)
         with semantic_layer_context(sl_type):
             parsed_config = _parse_partial_config(cls, configuration)
             try:
                 result = cls.execute_configuration_action(
                     action_id,
                     parsed_config,
-                    body.get("return_url"),
+                    completion_url,
                 )
             except ValueError as ex:
                 return self.response_400(message=str(ex))
 
-        return self.response(200, result=asdict(result))
+        return self.response(200, result={**asdict(result), "tab_id": tab_id})
 
     @expose("/<uuid>/actions", methods=("GET",))
-    @protect()
+    @protect_read("SemanticLayer", "SemanticView")
     @safe
+    @handle_api_exception
     @statsd_metrics
     def configuration_actions(self, uuid: str) -> FlaskResponse:
         """Return configuration actions for an existing semantic layer."""
-        layer = SemanticLayerDAO.find_by_uuid(uuid)
-        if not layer:
-            return self.response_404()
-        try:
-            layer.raise_for_access()
-        except SupersetSecurityException as ex:
-            return self.response(403, message=ex.message)
+        layer, error = self._action_layer(uuid, request.args.get("view_uuid"))
+        if error is not None:
+            return error
+        assert layer is not None
 
         cls = registry.get(layer.type)
         if not cls:
@@ -1033,7 +1042,7 @@ class SemanticLayerRestApi(BaseSupersetApi):
         if isinstance(configuration, str):
             configuration = json.loads(configuration)
 
-        with semantic_layer_context(layer.type):
+        with semantic_layer_context(layer.type, str(layer.uuid)):
             parsed_config = _parse_partial_config(cls, configuration or {})
             actions = [
                 asdict(action)
@@ -1042,8 +1051,9 @@ class SemanticLayerRestApi(BaseSupersetApi):
         return self.response(200, result=actions)
 
     @expose("/<uuid>/actions/<action_id>", methods=("POST",))
-    @protect()
+    @protect_read("SemanticLayer", "SemanticView")
     @safe
+    @handle_api_exception
     @statsd_metrics
     def semantic_layer_action(
         self,
@@ -1051,13 +1061,10 @@ class SemanticLayerRestApi(BaseSupersetApi):
         action_id: str,
     ) -> FlaskResponse:
         """Start a personal configuration action for an existing layer."""
-        layer = SemanticLayerDAO.find_by_uuid(uuid)
-        if not layer:
-            return self.response_404()
-        try:
-            layer.raise_for_access()
-        except SupersetSecurityException as ex:
-            return self.response(403, message=ex.message)
+        layer, error = self._action_layer(uuid, request.args.get("view_uuid"))
+        if error is not None:
+            return error
+        assert layer is not None
 
         cls = registry.get(layer.type)
         if not cls:
@@ -1065,24 +1072,109 @@ class SemanticLayerRestApi(BaseSupersetApi):
         configuration = layer.configuration
         if isinstance(configuration, str):
             configuration = json.loads(configuration)
-        body = request.get_json(silent=True) or {}
 
-        with semantic_layer_context(layer.type):
+        tab_id = str(uuid4())
+        completion_url = self._oauth2_completion_url(tab_id)
+        with semantic_layer_context(layer.type, str(layer.uuid)):
             parsed_config = _parse_partial_config(cls, configuration or {})
             try:
                 result = cls.execute_configuration_action(
                     action_id,
                     parsed_config,
-                    body.get("return_url"),
+                    completion_url,
                 )
             except ValueError as ex:
                 return self.response_400(message=str(ex))
-        return self.response(200, result=asdict(result))
+        return self.response(200, result={**asdict(result), "tab_id": tab_id})
+
+    @staticmethod
+    def _oauth2_completion_url(tab_id: str) -> str:
+        """Return the same-origin page that signals a completed connection."""
+        return url_for(
+            "SemanticLayerRestApi.oauth2_complete", tab_id=tab_id, _external=True
+        )
+
+    def _action_layer(
+        self, uuid: str, view_uuid: str | None = None
+    ) -> tuple[SemanticLayer | None, FlaskResponse | None]:
+        """Authorize a personal action using its originating data resource."""
+        if not is_feature_enabled("SEMANTIC_LAYERS"):
+            return None, self.response_404()
+        if get_user_id() is None:
+            return None, self.response_401()
+        layer = SemanticLayerDAO.find_by_uuid(uuid)
+        if layer is None:
+            return None, self.response_404()
+        try:
+            if view_uuid is None:
+                layer.raise_for_access()
+            else:
+                try:
+                    parsed_uuid = UUID(view_uuid)
+                except ValueError:
+                    return None, self.response_400(message="Invalid semantic view UUID")
+                view = (
+                    db.session.query(SemanticView)
+                    .filter(
+                        SemanticView.uuid == parsed_uuid,
+                        SemanticView.semantic_layer_uuid == layer.uuid,
+                    )
+                    .one_or_none()
+                )
+                if view is None:
+                    return None, self.response_404()
+                view.raise_for_access()
+        except SupersetSecurityException as ex:
+            return None, self.response(403, message=ex.message)
+        return layer, None
+
+    @expose("/<uuid>/oauth2/<action_id>", methods=("GET",))
+    @protect_read("SemanticLayer", "SemanticView")
+    @safe
+    @handle_api_exception
+    @statsd_metrics
+    def oauth2_start(self, uuid: str, action_id: str) -> FlaskResponse:
+        """Start a personal connection after an OAuth2 error link is clicked."""
+        layer, error = self._action_layer(uuid, request.args.get("view_uuid"))
+        if error is not None:
+            return error
+        assert layer is not None
+        try:
+            tab_id = str(UUID(request.args.get("tab_id", "")))
+        except ValueError:
+            return self.response_400(message="Invalid OAuth2 tab ID")
+        cls = registry.get(layer.type)
+        if cls is None:
+            return self.response_400(message=f"Unknown type: {layer.type}")
+        configuration = json.loads(layer.configuration or "{}")
+        with semantic_layer_context(layer.type, str(layer.uuid)):
+            parsed_config = _parse_partial_config(cls, configuration)
+            try:
+                result = cls.execute_configuration_action(
+                    action_id, parsed_config, self._oauth2_completion_url(tab_id)
+                )
+            except ValueError:
+                return self.response_400(message="Unable to start the connection")
+        return redirect(result.redirect_url)
+
+    @expose("/oauth2/complete/<uuid:tab_id>", methods=("GET",))
+    @protect_read("SemanticLayer", "SemanticView")
+    @safe
+    def oauth2_complete(self, tab_id: UUID) -> FlaskResponse:
+        """Notify the initiating tab without exposing credentials to the browser."""
+        if not is_feature_enabled("SEMANTIC_LAYERS"):
+            return self.response_404()
+        if get_user_id() is None:
+            return self.response_401()
+        return make_response(
+            render_template("superset/oauth2.html", tab_id=str(tab_id))
+        )
 
     @expose("/<uuid>/schema/runtime", methods=("POST",))
     @protect()
     @_requires_semantic_layers
     @safe
+    @handle_api_exception
     @statsd_metrics
     def runtime_schema(self, uuid: str) -> FlaskResponse:
         """Get runtime schema for a stored semantic layer.
@@ -1129,13 +1221,15 @@ class SemanticLayerRestApi(BaseSupersetApi):
             return self.response_400(message=f"Unknown type: {layer.type}")
 
         try:
-            with semantic_layer_context(layer.type):
+            with semantic_layer_context(layer.type, str(layer.uuid)):
                 schema: dict[str, Any] = cls.get_runtime_schema(
                     layer.implementation.configuration,  # type: ignore[attr-defined]
                     runtime_data,
                     transport=build_provider_transport(),
                     readiness=credential_readiness(json.loads(layer.configuration)),
                 )
+        except OAuth2RedirectError:
+            raise
         except SupersetSecurityException as ex:
             return self.response(403, message=ex.message, errors=[ex.to_dict()])
         except Exception as ex:  # pylint: disable=broad-except
@@ -1156,6 +1250,7 @@ class SemanticLayerRestApi(BaseSupersetApi):
     @protect()
     @_requires_semantic_layers
     @safe
+    @handle_api_exception
     @statsd_metrics
     def views(self, uuid: str) -> FlaskResponse:
         """List available views from a semantic layer.
@@ -1199,17 +1294,10 @@ class SemanticLayerRestApi(BaseSupersetApi):
 
         try:
             views = layer.implementation.get_semantic_views(runtime_data)
+        except OAuth2RedirectError:
+            raise
         except SupersetSecurityException as ex:
             return self.response(403, message=ex.message, errors=[ex.to_dict()])
-
-        except SemanticLayerAuthenticationRequiredError as ex:
-            return self.response(
-                428,
-                message=ex.message,
-                error_type="SEMANTIC_LAYER_AUTHENTICATION_REQUIRED",
-                action_id=ex.action_id,
-                semantic_layer_uuid=str(layer.uuid),
-            )
         except Exception as ex:  # pylint: disable=broad-except
             logger.error(
                 "Error fetching semantic views for layer %s: %s",
