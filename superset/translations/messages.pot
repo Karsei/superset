@@ -3343,6 +3343,12 @@ msgstr ""
 msgid "Changed time range to '%s'"
 msgstr ""
 
+msgid "Changes discarded"
+msgstr ""
+
+msgid "Changes saved"
+msgstr ""
+
 msgid "Changes saved."
 msgstr ""
 
@@ -6077,12 +6083,6 @@ msgstr ""
 msgid "Draft dashboard access"
 msgstr ""
 
-msgid "Draft discarded"
-msgstr ""
-
-msgid "Draft published"
-msgstr ""
-
 #, python-format
 msgid "Drag %s folder"
 msgstr ""
@@ -6421,6 +6421,9 @@ msgid "Editing"
 msgstr ""
 
 msgid "Editing 1 filter:"
+msgstr ""
+
+msgid "Editing could not be started."
 msgstr ""
 
 msgid "Editor"
@@ -8700,9 +8703,6 @@ msgid "Issue 1000 - The dataset is too large to query."
 msgstr ""
 
 msgid "Issue 1001 - The database is under an unusual load."
-msgstr ""
-
-msgid "It was published, discarded or expired, or it belongs to someone else."
 msgstr ""
 
 msgid "It won't be removed even if empty. It won't be shown in chart editing view if empty."
@@ -12481,7 +12481,7 @@ msgstr ""
 msgid "Restoring creates a new version. Your existing version history will not be lost."
 msgstr ""
 
-msgid "Restoring saves a new version, so no history is lost. Drafts started before the restore can no longer be published."
+msgid "Restoring saves a new version, so no history is lost. Unsaved changes made before the restore can no longer be saved."
 msgstr ""
 
 #, python-format
@@ -14057,7 +14057,7 @@ msgstr ""
 msgid "Show the numbers along the value axis."
 msgstr ""
 
-msgid "Show the published canvas"
+msgid "Show the saved canvas"
 msgstr ""
 
 msgid "Show total"
@@ -15003,9 +15003,6 @@ msgid "That change could not be saved."
 msgstr ""
 
 msgid "That change could not be undone."
-msgstr ""
-
-msgid "That draft could not be started."
 msgstr ""
 
 #, python-format
@@ -16314,6 +16311,15 @@ msgstr ""
 msgid "These are the datasets this filter will be applied to."
 msgstr ""
 
+msgid "These changes are no longer available"
+msgstr ""
+
+msgid "These changes are no longer available. They were saved, discarded or expired elsewhere."
+msgstr ""
+
+msgid "They were saved, discarded or expired, or they belong to someone else."
+msgstr ""
+
 #, python-format
 msgid "This %(schedule)s executes as another user. Only admins can change its content; set the Run As field to your own account to make this change."
 msgstr ""
@@ -16390,6 +16396,9 @@ msgid "This cannot be undone."
 msgstr ""
 
 msgid "This canvas changed while you were editing, so your change was undone."
+msgstr ""
+
+msgid "This canvas changed while you were editing, so your changes couldn't be saved."
 msgstr ""
 
 msgid "This canvas does not exist, or you do not have access to it"
@@ -16569,12 +16578,6 @@ msgid "This deletes the canvas for everyone. The widgets on it are not deleted."
 msgstr ""
 
 msgid "This dimension is not compatible with the current selections. Select a compatible dimension."
-msgstr ""
-
-msgid "This draft is no longer available"
-msgstr ""
-
-msgid "This draft was published, discarded or expired elsewhere."
 msgstr ""
 
 msgid "This email is already associated with an account. Please choose another one."
@@ -18962,6 +18965,9 @@ msgid "Your account is activated. You can sign in with your credentials."
 msgstr ""
 
 msgid "Your canvas is empty"
+msgstr ""
+
+msgid "Your changes were saved, discarded or expired elsewhere."
 msgstr ""
 
 msgid "Your changes will be lost if you leave without saving."
