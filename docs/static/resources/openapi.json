@@ -38370,6 +38370,10 @@
                     "format": "uuid",
                     "type": "string"
                   },
+                  "semantic_layer_uuid": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
                   "type": {
                     "type": "string"
                   }
